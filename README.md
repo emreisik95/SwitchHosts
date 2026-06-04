@@ -37,6 +37,7 @@ SwitchHosts is an App for managing hosts file, it is based on [Tauri](https://ta
 - Import/export hosts data, including importing backups from a URL
 - Move entries to the trashcan and restore or delete them later
 - Preferences for write mode, proxy, update checks, launch at login, post-apply commands, and the local HTTP API
+- Drive host switching from scripts via the local HTTP API and the `swh` CLI — see [cli/README.md](cli/README.md)
 
 ## Install
 

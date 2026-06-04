@@ -8,7 +8,18 @@
 //! | GET    | `/`            | `Hello SwitchHosts!` |
 //! | GET    | `/remote-test` | `# remote-test\n# <timestamp>` |
 //! | GET    | `/api/list`    | `{success, data: flat_list}` JSON |
-//! | GET    | `/api/toggle?id=<id>` | `ok` / `bad id.` / `not found.` |
+//! | GET    | `/api/toggle?id=<id>`  | `ok` / `bad id.` / `not found.` |
+//! | GET    | `/api/enable?id=<id>`  | `ok` / `bad id.` / `not found.` |
+//! | GET    | `/api/disable?id=<id>` | `ok` / `bad id.` / `not found.` |
+//! | GET    | `/api/current` | `{success, data: enabled_list}` JSON |
+//! | GET    | `/api/system-hosts` | current system hosts file, text |
+//!
+//! The `enable` / `disable` routes are CLI/automation conveniences that
+//! set an explicit `on` state rather than flipping it (idempotent), so a
+//! script can drive a known state without first reading the current one.
+//! They reuse the same `toggle_item` broadcast as `/api/toggle`, so the
+//! renderer's `onToggleItem` handler runs the full apply pipeline
+//! (`choice_mode` / folder semantics) for them too.
 //!
 //! Lifecycle:
 //!
@@ -129,7 +140,11 @@ async fn serve(app: AppHandle<Wry>, std_listener: std::net::TcpListener) -> Resu
         .route("/", get(home))
         .route("/remote-test", get(remote_test))
         .route("/api/list", get(api_list))
+        .route("/api/current", get(api_current))
+        .route("/api/system-hosts", get(api_system_hosts))
         .route("/api/toggle", get(api_toggle))
+        .route("/api/enable", get(api_enable))
+        .route("/api/disable", get(api_disable))
         .with_state(AppRouterState { app });
 
     let listener = tokio::net::TcpListener::from_std(std_listener)
@@ -169,21 +184,32 @@ async fn api_list(State(state): State<AppRouterState>) -> Response {
 }
 
 #[derive(Deserialize)]
-struct ToggleQuery {
+struct IdQuery {
     id: Option<String>,
 }
 
-async fn api_toggle(
-    State(state): State<AppRouterState>,
-    Query(q): Query<ToggleQuery>,
-) -> &'static str {
-    let Some(id) = q.id else {
+/// Desired `on` state for a `set_on_state` call.
+enum SetMode {
+    /// Flip the current value (`/api/toggle`).
+    Toggle,
+    /// Force a specific value (`/api/enable` = `true`, `/api/disable` =
+    /// `false`). Idempotent: re-driving an already-correct state still
+    /// returns `ok` and re-broadcasts, so a folder's `choice_mode`
+    /// cascade re-runs even when this node was already on/off.
+    Force(bool),
+}
+
+/// Shared body for the toggle / enable / disable routes. Loads the
+/// manifest, resolves the node, computes the target `on` value per
+/// `mode`, then broadcasts `toggle_item` so the renderer runs the full
+/// apply pipeline (matching `/api/toggle`'s original behaviour).
+fn set_on_state(state: &AppRouterState, id: Option<String>, mode: SetMode) -> &'static str {
+    let Some(id) = id else {
         return "bad id.";
     };
     if id.is_empty() {
         return "bad id.";
     }
-    log::info!("toggle: {id}");
 
     let app_state = state.app.state::<AppState>();
     let manifest = match Manifest::load(&app_state.paths) {
@@ -196,15 +222,67 @@ async fn api_toggle(
     let Some(node) = find_node(&manifest.root, &id) else {
         return "not found.";
     };
-    let on = node.get("on").and_then(Value::as_bool).unwrap_or(false);
+    let current = node.get("on").and_then(Value::as_bool).unwrap_or(false);
+    let target = match mode {
+        SetMode::Toggle => !current,
+        SetMode::Force(v) => v,
+    };
+    log::info!("set on={target}: {id}");
 
     // Mirror Electron: broadcast `toggle_item` so the main window's
     // existing onToggleItem handler runs the full apply pipeline,
     // including choice_mode / folder cascading semantics from
     // `setOnStateOfItem`. The envelope is the same `_args` shape every
     // other Tauri broadcast in this codebase uses.
-    let _ = state.app.emit("toggle_item", json!({ "_args": [id, !on] }));
+    let _ = state.app.emit("toggle_item", json!({ "_args": [id, target] }));
     "ok"
+}
+
+async fn api_toggle(State(state): State<AppRouterState>, Query(q): Query<IdQuery>) -> &'static str {
+    set_on_state(&state, q.id, SetMode::Toggle)
+}
+
+async fn api_enable(State(state): State<AppRouterState>, Query(q): Query<IdQuery>) -> &'static str {
+    set_on_state(&state, q.id, SetMode::Force(true))
+}
+
+async fn api_disable(State(state): State<AppRouterState>, Query(q): Query<IdQuery>) -> &'static str {
+    set_on_state(&state, q.id, SetMode::Force(false))
+}
+
+/// Flattened list of currently-enabled (`on == true`) entries.
+async fn api_current(State(state): State<AppRouterState>) -> Response {
+    let app_state = state.app.state::<AppState>();
+    match Manifest::load(&app_state.paths) {
+        Ok(manifest) => {
+            let enabled: Vec<Value> = flatten_root(&manifest.root)
+                .into_iter()
+                .filter(|n| n.get("on").and_then(Value::as_bool).unwrap_or(false))
+                .collect();
+            Json(json!({ "success": true, "data": enabled })).into_response()
+        }
+        Err(e) => Json(json!({ "success": false, "message": e.to_string() })).into_response(),
+    }
+}
+
+/// Current system hosts file content (plain text). Empty string if the
+/// file does not exist; 500 on any other read error.
+async fn api_system_hosts() -> Response {
+    let path = match crate::hosts_apply::write::system_hosts_path() {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            )
+                .into_response()
+        }
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(s) => s.into_response(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new().into_response(),
+        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 // ---- tree helpers ----------------------------------------------------------

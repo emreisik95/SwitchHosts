@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+#
+# swh — SwitchHosts CLI
+#
+# Thin wrapper around the SwitchHosts local HTTP API (default
+# 127.0.0.1:50761). Enable the API in Preferences → Advanced
+# ("HTTP API") for these commands to work.
+#
+# Usage:
+#   swh list                 List all profiles (id  on  type  title)
+#   swh current              List currently-enabled profiles
+#   swh enable <id>          Enable a profile (idempotent)
+#   swh disable <id>         Disable a profile (idempotent)
+#   swh toggle <id>          Flip a profile's enabled state
+#   swh system               Print the current system hosts file
+#   swh ping                 Health check
+#
+# Environment:
+#   SWH_HOST   API host (default: 127.0.0.1)
+#   SWH_PORT   API port (default: 50761)
+#   SWH_TOKEN  Bearer token, sent as Authorization header if set
+#
+# Exit codes: 0 ok, 1 usage error, 2 API/transport error.
+
+set -euo pipefail
+
+HOST="${SWH_HOST:-127.0.0.1}"
+PORT="${SWH_PORT:-50761}"
+BASE="http://${HOST}:${PORT}"
+
+have_jq() { command -v jq >/dev/null 2>&1; }
+
+# curl wrapper: fails (exit 2) on transport error or non-2xx status.
+api() {
+  local method="$1" path="$2"
+  local args=(-fsS -X "$method" --max-time 15)
+  [ -n "${SWH_TOKEN:-}" ] && args+=(-H "Authorization: Bearer ${SWH_TOKEN}")
+  if ! curl "${args[@]}" "${BASE}${path}"; then
+    echo "swh: request failed: ${method} ${path} (is the SwitchHosts HTTP API on?)" >&2
+    exit 2
+  fi
+}
+
+print_table() {
+  # Reads {success,data:[{id,on,type,title}]} on stdin -> columns.
+  if have_jq; then
+    jq -r '.data[] | [(.on // false | if . then "on " else "off" end), (.type // "-"), .id, (.title // "")] | @tsv' \
+      | awk -F'\t' 'BEGIN{printf "%-3s  %-7s  %-36s  %s\n","ON","TYPE","ID","TITLE"}
+                    {printf "%-3s  %-7s  %-36s  %s\n",$1,$2,$3,$4}'
+  else
+    cat
+    echo >&2 "swh: install 'jq' for tabular output"
+  fi
+}
+
+usage() { sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'; }
+
+cmd="${1:-}"; shift || true
+
+case "$cmd" in
+  list)     api GET /api/list | print_table ;;
+  current)  api GET /api/current | print_table ;;
+  enable)   [ $# -eq 1 ] || { echo "usage: swh enable <id>" >&2; exit 1; }; api GET "/api/enable?id=$1"; echo ;;
+  disable)  [ $# -eq 1 ] || { echo "usage: swh disable <id>" >&2; exit 1; }; api GET "/api/disable?id=$1"; echo ;;
+  toggle)   [ $# -eq 1 ] || { echo "usage: swh toggle <id>" >&2; exit 1; }; api GET "/api/toggle?id=$1"; echo ;;
+  system)   api GET /api/system-hosts ;;
+  ping)     api GET / ; echo ;;
+  ""|-h|--help|help) usage ;;
+  *)        echo "swh: unknown command '$cmd'" >&2; usage >&2; exit 1 ;;
+esac
